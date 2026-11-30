@@ -20,8 +20,8 @@ import { SpendingAccountWarning } from '../../components/SpendingAccountWarning'
 import { fontFamily } from '../../theme/typography';
 import { useTheme } from '../../hooks/useTheme';
 import type { ThemeColors } from '../../lib/theme';
-import { getWalletAddress } from '../../lib/walletStore';
 import { recoverStoredWalletFeePayer } from '../../lib/passkeyLogin';
+import { cleanupRetiredFeePayers } from '../../lib/feePayerSweep';
 import ActivityFeed from '../../components/ActivityFeed';
 import { useInitActivityFeed, hydrateActivityFeed, type TxRecord } from '../../lib/activityFeed';
 import { loadHorizonActivity } from '../../lib/horizonActivity';
@@ -63,6 +63,25 @@ async function recoverStrandedOnce(
     );
     // Every figure on screen was read before the money moved.
     await refreshAll(addr);
+  } catch {
+    // Deliberately silent.
+  }
+}
+
+let retiredCleanupAttempted = false;
+
+async function cleanupRetiredOnce(
+  addr: string,
+  refreshAll: (a: string) => Promise<void>,
+): Promise<void> {
+  if (retiredCleanupAttempted) return;
+  retiredCleanupAttempted = true;
+  try {
+    const outcomes = await cleanupRetiredFeePayers();
+    if (outcomes.some((o) => o.swept)) {
+      console.warn('[dashboard] cleaned up retired fee-payer leftover funds');
+      await refreshAll(addr);
+    }
   } catch {
     // Deliberately silent.
   }
@@ -243,6 +262,7 @@ export default function DashboardTab() {
           // breadcrumbs existed (idempotent, once per session, best-effort).
           void ensureBreadcrumbs();
           void recoverStrandedOnce(addr, refreshAll);
+          void cleanupRetiredOnce(addr, refreshAll);
         }
       })
       .catch(() => setWalletAddress(null));

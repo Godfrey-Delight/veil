@@ -18,7 +18,7 @@
  */
 
 import { migrateFeePayerToPasskey } from '../feePayerSweep';
-import { retainedForSweep } from '../feePayerRecovery';
+import { MoveRefusedError } from '../feePayerMove';
 
 const FROM = 'GC5S3DWEG3E5KJZDEOBKQE5KE4UKOYCZVOH5ZZNR6RTCSJK7QAOSWTLN';
 const FROM_SECRET = 'SBYAGHOUVBAQGNZF2DGXYTRSJZ3GDUDYBXMLEEIGTBMBPWYOOUKDLHMS';
@@ -34,42 +34,40 @@ function deps(
   return { loadAccount: jest.fn(async () => snapshot), sendXlm: send };
 }
 
-it('moves everything above the reserve to the passkey-derived account', async () => {
+it('moves the whole balance including the reserve to the passkey-derived account', async () => {
   // The real figures from the account this was written for.
   const send = jest.fn(async () => 'tx-hash');
   const outcome = await migrateFeePayerToPasskey(params, deps({ xlm: 6.865085, subentryCount: 3 }, send));
 
   expect(outcome).toEqual({
     swept: true,
-    amount: '4.2650850',
+    amount: '6.8650850',
     txHash: 'tx-hash',
     from: FROM,
     to: TO,
   });
   // The destination's secret goes with it: without that the new account
   // cannot open a trustline, and USDC would be left behind.
-  expect(send).toHaveBeenCalledWith(FROM_SECRET, TO, '4.2650850', TO_SECRET);
+  expect(send).toHaveBeenCalledWith(FROM_SECRET, TO, '6.8650850', TO_SECRET);
 });
 
-it('moves USDC even when every drop of XLM is reserve', async () => {
-  // This used to answer below-reserve and stop. The caller then kept the random
-  // key, which is safe, but a wallet in this state could never be repaired.
+it('moves the full balance even when every drop of XLM was reserve', async () => {
   const send = jest.fn(async () => 'tx-hash');
   const outcome = await migrateFeePayerToPasskey(
     params,
     deps({ xlm: 2.5, subentryCount: 3, hasOtherAssets: true }, send),
   );
 
-  expect(outcome).toMatchObject({ swept: true, amount: '0.0000000' });
-  expect(send).toHaveBeenCalledWith(FROM_SECRET, TO, '0.0000000', TO_SECRET);
+  expect(outcome).toMatchObject({ swept: true, amount: '2.5000000' });
+  expect(send).toHaveBeenCalledWith(FROM_SECRET, TO, '2.5000000', TO_SECRET);
 });
 
-it('leaves the account able to pay a fee afterwards', async () => {
+it('sends the whole balance to merge the account without leaving reserve behind', async () => {
   const send = jest.fn(async () => 'tx-hash');
   await migrateFeePayerToPasskey(params, deps({ xlm: 6.865085, subentryCount: 3 }, send));
 
   const moved = Number((send.mock.calls[0] as unknown as [string, string, string])[2]);
-  expect(6.865085 - moved).toBeCloseTo(retainedForSweep(3), 7);
+  expect(moved).toBeCloseTo(6.865085, 7);
 });
 
 it('reports nothing to move for an account that was never funded', async () => {
@@ -80,12 +78,13 @@ it('reports nothing to move for an account that was never funded', async () => {
   expect(send).not.toHaveBeenCalled();
 });
 
-it('refuses when the balance is entirely its own reserve', async () => {
-  const send = jest.fn(async () => 'tx-hash');
-  const outcome = await migrateFeePayerToPasskey(params, deps({ xlm: 2.0, subentryCount: 3 }, send));
+it('reports refusal when the move planner refuses', async () => {
+  const send = jest.fn(async () => {
+    throw new MoveRefusedError('destination-reserve', 1);
+  });
+  const outcome = await migrateFeePayerToPasskey(params, deps({ xlm: 0.5, subentryCount: 3 }, send));
 
-  expect(outcome).toEqual({ swept: false, reason: 'below-reserve' });
-  expect(send).not.toHaveBeenCalled();
+  expect(outcome).toEqual({ swept: false, reason: 'destination-reserve', shortfallXlm: 1 });
 });
 
 it('does nothing when the fee-payer is already the derived one', async () => {
