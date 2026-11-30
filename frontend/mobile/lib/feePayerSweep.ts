@@ -19,11 +19,18 @@
  *   the money exactly where it already was, which is the state the user is
  *   already in; a sign-in that fails because of it would be strictly worse.
  */
-import { Horizon, Networks } from '@stellar/stellar-sdk';
+import { Horizon, Keypair, Networks } from '@stellar/stellar-sdk';
 
 import { planFeePayerRecovery, retainedForSweep, type RecoveryPlan } from './feePayerRecovery';
 import { holdsOtherAssets, submitMove, MoveRefusedError, type MoveAccount, type MoveRefusal } from './feePayerMove';
 import { readBreadcrumbs } from './walletBreadcrumbs';
+import { getNetwork } from './network';
+import { inclusionFee } from './fees';
+import {
+  forgetRetiredFeePayerSecret,
+  getRetiredFeePayerSecrets,
+  getSignerSecret,
+} from './walletStore';
 
 export type AccountSnapshot = {
   /** XLM balance, or null when the account does not exist on the network. */
@@ -169,10 +176,9 @@ export const MAINNET_PASSPHRASE = Networks.PUBLIC;
  * secret is already in the secure store, and the destination is derived from
  * the user's own passkey. Neither is guessed.
  *
- * What stays behind is the account's reserve plus a little fee headroom — the
- * same arithmetic as the sweep. Reclaiming that too would mean merging the
- * account, which cannot be done while it holds subentries, and a failed merge
- * on a money path is a worse trade than leaving the reserve.
+ * The move frees the old account's reserve (closing empty trustlines, carrying
+ * breadcrumbs and merging the account), so the whole balance goes across and
+ * no reserve is left behind.
  */
 export async function migrateFeePayerToPasskey(
   params: { from: string; fromSecret: string; to: string; toSecret?: string | null },
@@ -190,12 +196,7 @@ export async function migrateFeePayerToPasskey(
   if (!snapshot || snapshot.xlm === null || snapshot.xlm <= 0) {
     return { swept: false, reason: 'legacy-empty' };
   }
-  const retained = retainedForSweep(snapshot.subentryCount);
-  const movable = snapshot.xlm - retained;
-  // An account whose XLM is all reserve can still hold USDC. That has to move
-  // before the key changes, or it is left on an account nothing can sign for.
-  if (movable <= 0 && !snapshot.hasOtherAssets) return { swept: false, reason: 'below-reserve' };
-  const amount = Math.max(0, movable).toFixed(7);
+  const amount = snapshot.xlm.toFixed(7);
   try {
     const txHash = await deps.sendXlm(params.fromSecret, params.to, amount, params.toSecret ?? null);
     return { swept: true, amount, txHash, from: params.from, to: params.to };
@@ -206,6 +207,98 @@ export async function migrateFeePayerToPasskey(
     }
     return { swept: false, reason: 'sweep-failed' };
   }
+}
+
+export type CleanupRetiredOutcome = {
+  address: string;
+  swept: boolean;
+  amount?: string;
+  txHash?: string;
+  reason?: string;
+};
+
+/**
+ * One-time cleanup for users who already moved (e.g. build 29) and have XLM
+ * left on their old spending account.
+ *
+ * Finds retired spending keys kept on the phone (`getRetiredFeePayerSecrets`),
+ * checks each account on the network, and brings what is left across using the
+ * same move-and-merge steps.
+ *
+ * It must NOT delete a retired key until its account is confirmed empty or merged.
+ */
+export async function cleanupRetiredFeePayers(
+  deps?: SweepDeps,
+): Promise<CleanupRetiredOutcome[]> {
+  const retiredSecrets = await getRetiredFeePayerSecrets();
+  if (retiredSecrets.length === 0) return [];
+
+  const activeSecret = await getSignerSecret();
+  if (!activeSecret) return [];
+  const activeAddress = Keypair.fromSecret(activeSecret).publicKey();
+
+  const sweepDeps = deps ?? defaultSweepDeps(null, getNetwork(), inclusionFee());
+  const outcomes: CleanupRetiredOutcome[] = [];
+
+  for (const secret of retiredSecrets) {
+    let retiredAddress: string;
+    try {
+      retiredAddress = Keypair.fromSecret(secret).publicKey();
+    } catch {
+      await forgetRetiredFeePayerSecret(secret);
+      continue;
+    }
+
+    if (retiredAddress === activeAddress) {
+      await forgetRetiredFeePayerSecret(secret);
+      continue;
+    }
+
+    let snapshot: AccountSnapshot | null;
+    try {
+      snapshot = await sweepDeps.loadAccount(retiredAddress);
+    } catch {
+      outcomes.push({ address: retiredAddress, swept: false, reason: 'network-error' });
+      continue;
+    }
+
+    // Confirmed empty or merged: account does not exist (404 / null) or has 0 balance and 0 subentries.
+    if (
+      !snapshot ||
+      snapshot.xlm === null ||
+      (snapshot.xlm <= 0 && snapshot.subentryCount === 0 && !snapshot.hasOtherAssets)
+    ) {
+      await forgetRetiredFeePayerSecret(secret);
+      outcomes.push({ address: retiredAddress, swept: false, reason: 'confirmed-empty' });
+      continue;
+    }
+
+    // Account still holds money or entries: bring what is left across!
+    const result = await migrateFeePayerToPasskey(
+      { from: retiredAddress, fromSecret: secret, to: activeAddress, toSecret: activeSecret },
+      sweepDeps,
+    );
+
+    if (result.swept) {
+      // Confirmed moved and merged: now safe to forget the retired key.
+      await forgetRetiredFeePayerSecret(secret);
+      outcomes.push({
+        address: retiredAddress,
+        swept: true,
+        amount: result.amount,
+        txHash: result.txHash,
+      });
+    } else {
+      // Failed or refused: key must stay on phone!
+      outcomes.push({
+        address: retiredAddress,
+        swept: false,
+        reason: typeof result.reason === 'string' ? result.reason : 'move-refused',
+      });
+    }
+  }
+
+  return outcomes;
 }
 
 export function defaultSweepDeps(

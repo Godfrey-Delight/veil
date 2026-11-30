@@ -147,6 +147,20 @@ export async function retireFeePayerSecret(secret: string): Promise<void> {
 }
 
 /**
+ * Drop a retired spending key from the phone once its account has been
+ * confirmed empty or merged.
+ *
+ * It must not be deleted while the account holds any balance or subentries;
+ * keeping it is the safety net that makes a failed move recoverable.
+ */
+export async function forgetRetiredFeePayerSecret(secret: string): Promise<void> {
+  const existing = await getRetiredFeePayerSecrets();
+  if (!existing.includes(secret)) return;
+  const next = existing.filter((s) => s !== secret);
+  await setSecureItem(await key(SecureKey.retiredFeePayers), JSON.stringify(next));
+}
+
+/**
  * The SDK's own AsyncStorage keys, namespaced the same way by the adapter in
  * components/WalletProvider.tsx. They have to be cleared alongside the secure
  * store, or a reset leaves the SDK still holding a credential id — which it

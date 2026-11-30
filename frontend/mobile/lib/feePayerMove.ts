@@ -43,6 +43,9 @@
  * the loss this file exists to prevent. `planMove` names the reason.
  */
 import { Asset, Horizon, Keypair, Operation, TransactionBuilder } from '@stellar/stellar-sdk';
+import { Buffer } from 'buffer';
+
+import { CRUMB_PK1, CRUMB_PK2, CRUMB_WALLET } from './walletBreadcrumbs';
 
 /** One entry of Horizon's `balances` array, reduced to what the plan reads. */
 export type MoveBalance = {
@@ -58,6 +61,7 @@ export type MoveBalance = {
 export type MoveAccount = {
   balances: MoveBalance[];
   subentry_count: number;
+  data_attr?: Record<string, string>;
   num_sponsoring?: number;
   num_sponsored?: number;
 };
@@ -87,6 +91,16 @@ export type MoveAsset = {
   needsTrustline: boolean;
 };
 
+export type MoveEmptyTrustline = {
+  code: string;
+  issuer: string;
+};
+
+export type MoveDataEntry = {
+  name: string;
+  value: string;
+};
+
 export type MovePlan =
   | {
       ok: true;
@@ -95,6 +109,9 @@ export type MovePlan =
       /** XLM sent first, in stroops. Zero means no native payment is made. */
       xlmStroops: bigint;
       assets: MoveAsset[];
+      emptyTrustlines: MoveEmptyTrustline[];
+      dataEntries: MoveDataEntry[];
+      mergesAccount: boolean;
       /** Reserve released by the closed trustlines, in stroops. */
       freedStroops: bigint;
     }
@@ -150,7 +167,7 @@ export function planMove(input: {
   from: MoveAccount;
   /** The new account, or null when it does not exist on the network yet. */
   to: MoveAccount | null;
-  xlmStroops: bigint;
+  xlmStroops?: bigint;
   /** Whether the caller can sign for the new account. */
   hasDestinationKey: boolean;
 }): MovePlan {
@@ -160,56 +177,137 @@ export function planMove(input: {
   }
 
   const assets: MoveAsset[] = [];
+  const emptyTrustlines: MoveEmptyTrustline[] = [];
+
   for (const balance of from.balances) {
     if (balance.asset_type === 'native') continue;
-    const held = toStroops(balance.balance);
-    if (held === 0n) continue;
+    if (balance.asset_type === 'liquidity_pool_shares') {
+      return { ok: false, reason: 'pool-shares' };
+    }
     if (!isCredit(balance) || !balance.asset_code || !balance.asset_issuer) {
       return { ok: false, reason: 'pool-shares' };
     }
     if (toStroops(balance.selling_liabilities ?? '0') > 0n) return { ok: false, reason: 'open-offers' };
     if (balance.is_authorized === false) return { ok: false, reason: 'frozen-asset' };
-    const alreadyTrusted = !!to?.balances.some(
-      (b) => b.asset_code === balance.asset_code && b.asset_issuer === balance.asset_issuer,
-    );
-    assets.push({
-      code: balance.asset_code,
-      issuer: balance.asset_issuer,
-      amount: balance.balance,
-      needsTrustline: !alreadyTrusted,
-    });
+
+    const held = toStroops(balance.balance);
+    if (held > 0n) {
+      const alreadyTrusted = !!to?.balances.some(
+        (b) => b.asset_code === balance.asset_code && b.asset_issuer === balance.asset_issuer,
+      );
+      assets.push({
+        code: balance.asset_code,
+        issuer: balance.asset_issuer,
+        amount: balance.balance,
+        needsTrustline: !alreadyTrusted,
+      });
+    } else {
+      emptyTrustlines.push({
+        code: balance.asset_code,
+        issuer: balance.asset_issuer,
+      });
+    }
   }
-  if (assets.length > MAX_ASSETS) return { ok: false, reason: 'too-many-assets' };
+  if (assets.length + emptyTrustlines.length > MAX_ASSETS) return { ok: false, reason: 'too-many-assets' };
+
+  const dataEntries: MoveDataEntry[] = from.data_attr
+    ? Object.entries(from.data_attr).map(([name, value]) => ({ name, value }))
+    : [];
+
+  const hasPk1 = dataEntries.some((d) => d.name === CRUMB_PK1);
+  const breadcrumbsToCarry = dataEntries.filter((d) => {
+    if (d.name === CRUMB_PK1 || d.name === CRUMB_PK2) return true;
+    if (d.name === CRUMB_WALLET && !hasPk1) return true;
+    return false;
+  });
+
+  const nonNativeCount = from.balances.filter((b) => b.asset_type !== 'native').length;
+  const inferredDataCount = from.data_attr
+    ? dataEntries.length
+    : Math.max(0, from.subentry_count - nonNativeCount);
 
   const newTrustlines = BigInt(assets.filter((a) => a.needsTrustline).length);
-  if (newTrustlines > 0n && !input.hasDestinationKey) return { ok: false, reason: 'no-destination-key' };
+  const needsToSign = newTrustlines > 0n || breadcrumbsToCarry.length > 0;
+  if (needsToSign && !input.hasDestinationKey) return { ok: false, reason: 'no-destination-key' };
 
-  // The new account must be able to hold what arrives: two base reserves for
-  // itself and one for every trustline, old and new.
-  const xlm = input.xlmStroops > 0n ? input.xlmStroops : 0n;
-  let needed: bigint;
-  let have: bigint;
-  if (to === null) {
-    needed = (2n + newTrustlines) * BASE_RESERVE;
-    have = xlm;
+  const fromNative = from.balances.find((b) => b.asset_type === 'native');
+  const fromNativeStroops = toStroops(fromNative?.balance ?? '0');
+  const toNativeStroops = to
+    ? toStroops(to.balances.find((b) => b.asset_type === 'native')?.balance ?? '0')
+    : 0n;
+
+  const toDataAttr = to?.data_attr ?? {};
+  const newBreadcrumbsOnTo = BigInt(
+    breadcrumbsToCarry.filter((d) => !(d.name in toDataAttr)).length,
+  );
+  const totalSubentriesOnTo = BigInt(to?.subentry_count ?? 0) + newTrustlines + newBreadcrumbsOnTo;
+  const finalNeededOnTo = (2n + totalSubentriesOnTo) * BASE_RESERVE;
+
+  const freedFromReserve = (2n + BigInt(from.subentry_count)) * BASE_RESERVE;
+  let totalFromXlm: bigint;
+  if (input.xlmStroops === 0n) {
+    totalFromXlm = 0n;
+  } else if (input.xlmStroops !== undefined) {
+    totalFromXlm = input.xlmStroops + freedFromReserve;
+    if (totalFromXlm > fromNativeStroops) totalFromXlm = fromNativeStroops;
   } else {
-    const native = to.balances.find((b) => b.asset_type === 'native');
-    have = toStroops(native?.balance ?? '0') + xlm;
-    needed = (2n + BigInt(to.subentry_count) + newTrustlines) * BASE_RESERVE;
+    totalFromXlm = fromNativeStroops;
   }
-  if (have < needed) {
-    const shortfallStroops = needed - have;
-    // Work out the shortfall from the same numbers planMove already has: what
-    // the new account needs, minus the XLM that can go across. Round up to a
-    // number a person would actually send, and add a small margin for the fee.
+  const toFinalStroops = toNativeStroops + totalFromXlm;
+
+  // Check 1: Can from fund to up front before merge?
+  let neededUpFront = 0n;
+  let upFrontShortfall: bigint | null = null;
+  if (to === null) {
+    neededUpFront = (2n + newTrustlines) * BASE_RESERVE;
+    const remainingSubentriesOnFrom = BigInt(assets.length);
+    const fromReserveAtCreate = (2n + remainingSubentriesOnFrom) * BASE_RESERVE;
+    const availableUpFront =
+      fromNativeStroops > fromReserveAtCreate ? fromNativeStroops - fromReserveAtCreate : 0n;
+    if (availableUpFront < neededUpFront) {
+      upFrontShortfall = neededUpFront - availableUpFront;
+    }
+  } else {
+    const toNeededBeforeMerge = (2n + BigInt(to.subentry_count) + newTrustlines) * BASE_RESERVE;
+    if (toNativeStroops < toNeededBeforeMerge) {
+      const toShortfallBeforeMerge = toNeededBeforeMerge - toNativeStroops;
+      const remainingSubentriesOnFrom = BigInt(assets.length);
+      const fromReserveAtCreate = (2n + remainingSubentriesOnFrom) * BASE_RESERVE;
+      const availableFrom =
+        fromNativeStroops > fromReserveAtCreate ? fromNativeStroops - fromReserveAtCreate : 0n;
+      if (availableFrom < toShortfallBeforeMerge) {
+        upFrontShortfall = toShortfallBeforeMerge - availableFrom;
+      }
+    }
+  }
+
+  // Check 2: At transaction completion, can to afford its full reserve?
+  const finalShortfall = toFinalStroops < finalNeededOnTo ? finalNeededOnTo - toFinalStroops : null;
+
+  if (finalShortfall !== null || upFrontShortfall !== null) {
+    const shortfallStroops = finalShortfall ?? upFrontShortfall!;
     const shortfallXlmRaw = Number(shortfallStroops) / Number(STROOPS_PER_XLM);
     const shortfallXlm = Math.max(1, Math.ceil(shortfallXlmRaw + 0.05));
-    return {
-      ok: false,
-      reason: 'destination-reserve',
-      shortfallStroops,
-      shortfallXlm,
-    };
+    return { ok: false, reason: 'destination-reserve', shortfallStroops, shortfallXlm };
+  }
+
+  let xlm: bigint;
+  if (to === null) {
+    const remainingSubentriesOnFrom = BigInt(assets.length);
+    const fromReserveAtCreate = (2n + remainingSubentriesOnFrom) * BASE_RESERVE;
+    const availableUpFront =
+      fromNativeStroops > fromReserveAtCreate ? fromNativeStroops - fromReserveAtCreate : 0n;
+
+    xlm = neededUpFront;
+    if (
+      input.xlmStroops !== undefined &&
+      input.xlmStroops >= neededUpFront &&
+      input.xlmStroops <= availableUpFront
+    ) {
+      xlm = input.xlmStroops;
+    }
+  } else {
+    xlm = input.xlmStroops && input.xlmStroops > 0n ? input.xlmStroops : 0n;
   }
 
   return {
@@ -217,7 +315,10 @@ export function planMove(input: {
     createsAccount: to === null,
     xlmStroops: xlm,
     assets,
-    freedStroops: BigInt(assets.length) * BASE_RESERVE,
+    emptyTrustlines,
+    dataEntries,
+    mergesAccount: true,
+    freedStroops: BigInt(assets.length + emptyTrustlines.length) * BASE_RESERVE,
   };
 }
 
@@ -284,32 +385,70 @@ export async function submitMove(params: {
     fee: params.fee,
     networkPassphrase: params.net.networkPassphrase,
   });
+
+  // 1. Close empty trustlines on the old account so its reserve is released.
+  for (const item of plan.emptyTrustlines) {
+    const asset = new Asset(item.code, item.issuer);
+    builder.addOperation(Operation.changeTrust({ asset, limit: '0' }));
+  }
+
+  // 2. Remove data entries / recovery breadcrumbs from the old account.
+  const fromData = (fromAccount.data_attr ?? {}) as Record<string, string>;
+  for (const name of Object.keys(fromData)) {
+    builder.addOperation(Operation.manageData({ name, value: null }));
+  }
+
+  // 3. Fund / create the new account up front if it does not exist yet.
   if (plan.createsAccount) {
     builder.addOperation(
       Operation.createAccount({ destination: params.to, startingBalance: fromStroops(plan.xlmStroops) }),
     );
-  } else if (plan.xlmStroops > 0n) {
-    builder.addOperation(
-      Operation.payment({ destination: params.to, asset: Asset.native(), amount: fromStroops(plan.xlmStroops) }),
-    );
+  } else if (toAccount !== null) {
+    const toNative = toStroops(toAccount.balances.find((b) => b.asset_type === 'native')?.balance ?? '0');
+    const newTrustlines = BigInt(plan.assets.filter((a) => a.needsTrustline).length);
+    const toNeededBeforeMerge = (2n + BigInt(toAccount.subentry_count) + newTrustlines) * BASE_RESERVE;
+    if (toNative < toNeededBeforeMerge) {
+      const initialPayment = toNeededBeforeMerge - toNative;
+      builder.addOperation(
+        Operation.payment({ destination: params.to, asset: Asset.native(), amount: fromStroops(initialPayment) }),
+      );
+    }
   }
+
+  // 4. Carry all assets with balance to the new account, then close old trustlines.
   for (const item of plan.assets) {
     const asset = new Asset(item.code, item.issuer);
     if (item.needsTrustline) builder.addOperation(Operation.changeTrust({ asset, source: params.to }));
     builder.addOperation(Operation.payment({ destination: params.to, asset, amount: item.amount }));
-    // Limit 0 removes the trustline. The network refuses it unless the balance
-    // is exactly zero, which the payment above has just made true.
     builder.addOperation(Operation.changeTrust({ asset, limit: '0' }));
   }
-  if (plan.freedStroops > 0n) {
-    builder.addOperation(
-      Operation.payment({ destination: params.to, asset: Asset.native(), amount: fromStroops(plan.freedStroops) }),
-    );
+
+  // 5. Merge the old account into the new one (now that it has zero subentries left).
+  // The merge transfers the whole remaining balance including the 1 XLM base reserve.
+  builder.addOperation(Operation.accountMerge({ destination: params.to }));
+
+  // 6. Carry the recovery breadcrumbs to the new account.
+  const hasPk1 = CRUMB_PK1 in fromData;
+  for (const [name, b64Val] of Object.entries(fromData)) {
+    if (name === CRUMB_PK1 || name === CRUMB_PK2 || (name === CRUMB_WALLET && !hasPk1)) {
+      builder.addOperation(
+        Operation.manageData({
+          name,
+          value: Buffer.from(b64Val, 'base64'),
+          source: params.to,
+        }),
+      );
+    }
   }
 
   const tx = builder.setTimeout(60).build();
   tx.sign(fromKey);
-  if (toKey && plan.assets.some((a) => a.needsTrustline)) tx.sign(toKey);
+
+  const hasCrumbWrites =
+    CRUMB_PK1 in fromData || CRUMB_PK2 in fromData || (CRUMB_WALLET in fromData && !hasPk1);
+  if (toKey && (plan.assets.some((a) => a.needsTrustline) || hasCrumbWrites)) {
+    tx.sign(toKey);
+  }
   const result = await server.submitTransaction(tx);
   return (result as { hash: string }).hash;
 }

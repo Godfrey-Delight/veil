@@ -7,7 +7,19 @@
  * pay for Horizon round trips it does not need, and above all that it cannot
  * take a sign-in down with it.
  */
-import { snapshotFromHorizon, sweepStrandedFeePayer, type SweepDeps } from '../feePayerSweep';
+import { Keypair } from '@stellar/stellar-sdk';
+import { cleanupRetiredFeePayers, snapshotFromHorizon, sweepStrandedFeePayer, type SweepDeps } from '../feePayerSweep';
+import { MoveRefusedError } from '../feePayerMove';
+
+const mockGetRetiredFeePayerSecrets = jest.fn();
+const mockForgetRetiredFeePayerSecret = jest.fn();
+const mockGetSignerSecret = jest.fn();
+
+jest.mock('../walletStore', () => ({
+  getRetiredFeePayerSecrets: () => mockGetRetiredFeePayerSecrets(),
+  forgetRetiredFeePayerSecret: (...a: unknown[]) => mockForgetRetiredFeePayerSecret(...a),
+  getSignerSecret: () => mockGetSignerSecret(),
+}));
 
 const WALLET = 'CARM3RKO7MDAHVAR7RP3AEMO2GXVHRLA5FSEZD5OE2WARCADCEKGDK62';
 const PRF = 'GA2CDKKI5XY575WCB33XCRCGUZZVA6NODDJWHB7VHXVDRYZ356VI6FNW';
@@ -233,5 +245,126 @@ describe('snapshotFromHorizon', () => {
       subentryCount: 0,
       hasOtherAssets: false,
     });
+  });
+});
+
+describe('cleanupRetiredFeePayers', () => {
+  const activeKp = Keypair.random();
+  const retiredKp = Keypair.random();
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockGetRetiredFeePayerSecrets.mockResolvedValue([]);
+    mockGetSignerSecret.mockResolvedValue(activeKp.secret());
+    mockForgetRetiredFeePayerSecret.mockResolvedValue(undefined);
+  });
+
+  it('returns empty list when there are no retired secrets', async () => {
+    mockGetRetiredFeePayerSecrets.mockResolvedValue([]);
+    const res = await cleanupRetiredFeePayers();
+    expect(res).toEqual([]);
+    expect(mockForgetRetiredFeePayerSecret).not.toHaveBeenCalled();
+  });
+
+  it('returns empty list when there is no active secret', async () => {
+    mockGetRetiredFeePayerSecrets.mockResolvedValue([retiredKp.secret()]);
+    mockGetSignerSecret.mockResolvedValue(null);
+    const res = await cleanupRetiredFeePayers();
+    expect(res).toEqual([]);
+    expect(mockForgetRetiredFeePayerSecret).not.toHaveBeenCalled();
+  });
+
+  it('forgets retired secret if it equals the active secret', async () => {
+    mockGetRetiredFeePayerSecrets.mockResolvedValue([activeKp.secret()]);
+    const res = await cleanupRetiredFeePayers();
+    expect(res).toEqual([]);
+    expect(mockForgetRetiredFeePayerSecret).toHaveBeenCalledWith(activeKp.secret());
+  });
+
+  it('forgets the retired key when the account is confirmed empty (404/null)', async () => {
+    mockGetRetiredFeePayerSecrets.mockResolvedValue([retiredKp.secret()]);
+    const d = deps({
+      loadAccount: jest.fn(async () => null),
+    });
+
+    const res = await cleanupRetiredFeePayers(d);
+    expect(res).toEqual([
+      { address: retiredKp.publicKey(), swept: false, reason: 'confirmed-empty' },
+    ]);
+    expect(mockForgetRetiredFeePayerSecret).toHaveBeenCalledWith(retiredKp.secret());
+  });
+
+  it('forgets the retired key when the account has 0 balance and 0 subentries', async () => {
+    mockGetRetiredFeePayerSecrets.mockResolvedValue([retiredKp.secret()]);
+    const d = deps({
+      loadAccount: jest.fn(async () => ({ xlm: 0, subentryCount: 0, hasOtherAssets: false })),
+    });
+
+    const res = await cleanupRetiredFeePayers(d);
+    expect(res).toEqual([
+      { address: retiredKp.publicKey(), swept: false, reason: 'confirmed-empty' },
+    ]);
+    expect(mockForgetRetiredFeePayerSecret).toHaveBeenCalledWith(retiredKp.secret());
+  });
+
+  it('migrates leftover balance and forgets key on success', async () => {
+    mockGetRetiredFeePayerSecrets.mockResolvedValue([retiredKp.secret()]);
+    const d = deps({
+      loadAccount: jest.fn(async (addr: string) =>
+        addr === retiredKp.publicKey()
+          ? { xlm: 2.66, subentryCount: 3, hasOtherAssets: false }
+          : { xlm: 0, subentryCount: 0, hasOtherAssets: false },
+      ),
+      sendXlm: jest.fn(async () => 'cleanup_tx_hash_123'),
+    });
+
+    const res = await cleanupRetiredFeePayers(d);
+    expect(res).toEqual([
+      {
+        address: retiredKp.publicKey(),
+        swept: true,
+        amount: '2.6600000',
+        txHash: 'cleanup_tx_hash_123',
+      },
+    ]);
+    expect(d.sendXlm).toHaveBeenCalledWith(
+      retiredKp.secret(),
+      activeKp.publicKey(),
+      '2.6600000',
+      activeKp.secret(),
+    );
+    expect(mockForgetRetiredFeePayerSecret).toHaveBeenCalledWith(retiredKp.secret());
+  });
+
+  it('DOES NOT forget retired key when move is refused', async () => {
+    mockGetRetiredFeePayerSecrets.mockResolvedValue([retiredKp.secret()]);
+    const d = deps({
+      loadAccount: jest.fn(async () => ({ xlm: 0.5, subentryCount: 1, hasOtherAssets: false })),
+      sendXlm: jest.fn(async () => {
+        throw new MoveRefusedError('destination-reserve', 1);
+      }),
+    });
+
+    const res = await cleanupRetiredFeePayers(d);
+    expect(res).toEqual([
+      { address: retiredKp.publicKey(), swept: false, reason: 'destination-reserve' },
+    ]);
+    // Safety invariant: retired key must NEVER be deleted until confirmed empty or merged!
+    expect(mockForgetRetiredFeePayerSecret).not.toHaveBeenCalled();
+  });
+
+  it('DOES NOT forget retired key when network fails to load account', async () => {
+    mockGetRetiredFeePayerSecrets.mockResolvedValue([retiredKp.secret()]);
+    const d = deps({
+      loadAccount: jest.fn(async () => {
+        throw new Error('Connection failed');
+      }),
+    });
+
+    const res = await cleanupRetiredFeePayers(d);
+    expect(res).toEqual([
+      { address: retiredKp.publicKey(), swept: false, reason: 'network-error' },
+    ]);
+    expect(mockForgetRetiredFeePayerSecret).not.toHaveBeenCalled();
   });
 });

@@ -5,7 +5,7 @@ import { Buffer } from 'buffer';
 
 import { deriveFeePayerKeypair } from './deriveFeePayer';
 import { getFeePayerInfo, recordFeePayerSource } from './feePayerSource';
-import { defaultSweepDeps, sweepStrandedFeePayer, type SweepOutcome } from './feePayerSweep';
+import { cleanupRetiredFeePayers, defaultSweepDeps, sweepStrandedFeePayer, type SweepOutcome } from './feePayerSweep';
 import { inclusionFee } from './fees';
 import { getNetwork, getNetworkName } from './network';
 import { discoverWithPrf, nativePrfEvaluator, type DiscoveredPasskey } from './passkey';
@@ -140,6 +140,7 @@ export async function recoverStoredWalletFeePayer(): Promise<SweepOutcome> {
   const info = await getFeePayerInfo().catch(() => null);
   if (info?.source === 'random') return { swept: false, reason: 'fee-payer-not-passkey-bound' };
   const storedSigner = await getPasskeyPublicKey().catch(() => null);
+  void cleanupRetiredFeePayers().catch(() => undefined);
   return recoverStrandedFeePayer(
     storedAddress,
     storedSecret,
